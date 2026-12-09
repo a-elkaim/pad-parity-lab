@@ -1,0 +1,19 @@
+# Captures and anything taken from a console or a game: never commit
+captures/
+dump/
+*.bin
+*.img
+*.sprx
+*.self
+*.wav
+# Build outputs
+*.elf
+*.o
+hookblob.h
+hooks.dis
+# Local
+__pycache__/
+*.pyc
+*.bak
+larpcap.ctl
+larpcap.state
