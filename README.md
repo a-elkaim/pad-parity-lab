@@ -14,7 +14,7 @@ It was built to bring [larp](https://github.com/larpcity/larp) (the Xbox build o
 | `ps5/libdump/` | Read-only PS5 payload: it dumps a loaded system library's image (here `libScePad.sprx`) with its symbols (TCP 9112), for static analysis of what the system does with an effect (`dis.py`). |
 | `host/` | PC side. `padcap_web.py` is a local web app (127.0.0.1:8765) that sends the payload, captures, starts and stops the larp capture, browses and plays captures and their waveforms, compares a PS5 and a larp capture, and replays a capture on a wired DualSense. Also `padcap_receive.py` (command-line receiver), `padcap_decode.py` (a `.bin` becomes WAVs and event lists), `padcap_replay.py` (haptics on channels 3/4, triggers and motors through SDL3; can change the gain, the power level and the trigger force) and `haptics_clicks.py` (finds and describes haptic events). |
 | `analysis/` | Comparison scripts over decoded captures (see below). |
-| `larp/` | `padcap.rs`, the capture module for larp (`LARP_PADCAP=1`) that writes the same format from the PC side, and `HOOKS.md`, where to call it from. |
+| `larp/` | `padcap.rs`, the capture module for larp (`LARP_PADCAP=1`) that writes the same format from the PC side, and `HOOKS.md`, where to call it from. A larp branch with it already wired in: [`a-elkaim/larp@dualsense-padcap`](https://github.com/a-elkaim/larp/tree/dualsense-padcap). |
 
 ## Requirements
 
@@ -26,7 +26,7 @@ It was built to bring [larp](https://github.com/larpcity/larp) (the Xbox build o
 
 1. Start the web app: `python -I host/padcap_web.py`, then open http://127.0.0.1:8765.
 2. **PS5:** enter the console's IP and press *Start capture* (it sends `ps5/padcap/padcap.elf` to the ELF loader and receives the stream), play the sequence, then *Stop capture*. Without the web app, use `ps5/padcap/send-payload.ps1 -Ps5 <ip>`, `host/padcap_receive.py <ip>` and `ps5/padcap/stop-capture.ps1 -Ps5 <ip>`.
-3. **larp:** run a larp build that includes `larp/padcap.rs`, with `LARP_PADCAP=1` and `LARP_PADCAP_DIR=<this repo>/captures`. The capture stays idle until the web app's *Start larp capture* (through `larpcap.ctl` / `larpcap.state` in that folder).
+3. **larp:** run a larp build that includes `larp/padcap.rs` (build the [`dualsense-padcap`](https://github.com/a-elkaim/larp/tree/dualsense-padcap) branch, or wire it in yourself with `larp/HOOKS.md`), with `LARP_PADCAP=1` and `LARP_PADCAP_DIR=<this repo>/captures`. The capture stays idle until the web app's *Start larp capture* (through `larpcap.ctl` / `larpcap.state` in that folder).
 4. Captures are saved as `captures/<yyyymmdd-hhmmss>-ps5cap|larpcap-<name>.bin` (or `$PADCAP_CAPTURES`) and decoded into a folder of the same name:
    - `haptics.wav`: the haptics port, 2 ch float32 48 kHz (what drives the actuators);
    - `speaker.wav`: the speaker port, mono;

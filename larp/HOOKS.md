@@ -1,5 +1,7 @@
 # Wiring `padcap.rs` into larp
 
+The branch [`a-elkaim/larp@dualsense-padcap`](https://github.com/a-elkaim/larp/tree/dualsense-padcap) already has all of this wired in (commit [`c701bf2`](https://github.com/a-elkaim/larp/commit/c701bf2)), except the optional per-sound sends below. The steps here are for another larp branch.
+
 Copy `padcap.rs` to `crates/larp-hle/src/modules/gameinput/padcap.rs` and add these calls. Each one is a single line. While the capture is idle, each call costs one atomic load. These calls aren't part of larp's PR: keep them on a local test branch.
 
 | File (`crates/larp-hle/src/modules/gameinput/…`) | Where | Call |
