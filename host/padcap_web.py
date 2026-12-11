@@ -311,6 +311,8 @@ def rename_capture(name, text):
     folder = os.path.join(LOGS, name)
     if os.path.isdir(folder):
         os.rename(folder, os.path.join(LOGS, new))
+    if os.path.isfile(settings_path(name)):
+        os.rename(settings_path(name), settings_path(new))
     return new
 
 
@@ -369,6 +371,8 @@ def delete_capture(name):
     folder = os.path.join(LOGS, name)
     if os.path.isdir(folder):
         shutil.rmtree(folder)
+    if os.path.isfile(settings_path(name)):
+        os.remove(settings_path(name))
     return f'deleted {name}'
 
 
@@ -498,6 +502,113 @@ def stop_capture(host):
     return f'stop sent to {host}:9111 (padcap restores the game and ends the capture)'
 
 
+# ---------------------------------------------------------------- capture settings
+# Each capture can have <name>.settings.json beside its .bin: what the capture was made
+# with, for anyone comparing it later (analysis/effect_report.py copies it into its report).
+# larp's part is read from the header of its play.log ($PADCAP_LARP_LOG, else play.log in
+# the captures folder's parent or the captures folder), with paths replaced by <path>.
+SETTINGS_DEFAULTS = os.path.join(LOGS, 'settings-defaults.json')
+FIELDS = {
+    'PS5': ['console_firmware', 'game_version', 'controller', 'controller_firmware', 'vibration_intensity',
+            'trigger_effect_intensity', 'notes'],
+    'larp': ['controller', 'controller_firmware', 'connection', 'notes'],
+}
+PATH_RE = re.compile(r'(?:[A-Za-z]:[\\/]|\\\\)[^\s"\',;=]*(?:[ ][^\s"\',;=:]+)*')
+
+
+def settings_path(name):
+    return os.path.join(LOGS, name + '.settings.json')
+
+
+def larp_log():
+    for p in (os.environ.get('PADCAP_LARP_LOG'), os.path.join(os.path.dirname(LOGS), 'play.log'),
+              os.path.join(LOGS, 'play.log')):
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+REDACT = ('LARP_OWNED',)
+STAMP_RE = re.compile(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z')
+
+
+def larp_header(name=None):
+    """larp's commit, build, launch and settings lines from the top of play.log, paths redacted.
+    With a capture name: only if the capture was made during that run of larp."""
+    p = larp_log()
+    if not p:
+        return None
+    modified = datetime.datetime.fromtimestamp(os.path.getmtime(p)).astimezone()
+    out = {'log_modified': modified.isoformat(timespec='seconds'), 'lines': []}
+    started = None
+    with open(p, encoding='utf-8', errors='replace') as f:
+        for i, line in enumerate(f):
+            m = STAMP_RE.search(line[:60])
+            if m:
+                started = datetime.datetime.fromisoformat(m.group(1)).replace(tzinfo=datetime.timezone.utc)
+                break
+            if i > 60:
+                break
+            key = line[:15].strip()
+            if key in ('larp', 'build', 'launch', 'settings'):
+                text = PATH_RE.sub('<path>', line.rstrip())
+                for k in REDACT:
+                    text = re.sub(k + r'=\S+', k + '=<set>', text)
+                out['lines'].append(text)
+                if key == 'larp':
+                    m = re.search(r'commit ([0-9a-f]{7,40})', line)
+                    if m:
+                        out['commit'] = m.group(1)
+                for m in re.finditer(r'(LARP_[A-Z0-9_]+)=(\S+)', text):
+                    out.setdefault('env', {})[m.group(1)] = m.group(2)
+    if started:
+        out['run_started'] = started.astimezone().isoformat(timespec='seconds')
+    if name:
+        when = datetime.datetime.strptime(stamp_of(name), '%Y%m%d-%H%M%S').astimezone()
+        slack = datetime.timedelta(seconds=5)
+        if not started or not started - slack <= when <= modified + slack:
+            return {'note': 'play.log is from another run of larp than this capture: fill the fields by hand'}
+    return out
+
+
+def load_settings(name):
+    """The saved settings, else the remembered defaults for this source with larp's header."""
+    src = 'larp' if is_larp(name) else 'PS5'
+    try:
+        saved = json.load(open(settings_path(name), encoding='utf-8'))
+        return {'saved': True, 'fields': FIELDS[src], 'settings': saved}
+    except (OSError, ValueError):
+        pass
+    try:
+        defaults = json.load(open(SETTINGS_DEFAULTS, encoding='utf-8')).get(src, {})
+    except (OSError, ValueError):
+        defaults = {}
+    st = {'source': src, 'capture': name, **{k: defaults.get(k, '') for k in FIELDS[src] if k != 'notes'}}
+    if src == 'larp':
+        st['larp'] = larp_header(name)
+    return {'saved': False, 'fields': FIELDS[src], 'settings': st}
+
+
+def save_settings(name, values):
+    src = 'larp' if is_larp(name) else 'PS5'
+    cur = load_settings(name)['settings']
+    for k in FIELDS[src]:
+        if k in values:
+            cur[k] = str(values[k])[:500]
+    cur['source'], cur['capture'] = src, name
+    cur['saved_at'] = datetime.datetime.now().isoformat(timespec='seconds')
+    with open(settings_path(name), 'w', encoding='utf-8') as f:
+        json.dump(cur, f, indent=1)
+    try:
+        defaults = json.load(open(SETTINGS_DEFAULTS, encoding='utf-8'))
+    except (OSError, ValueError):
+        defaults = {}
+    defaults[src] = {k: cur.get(k, '') for k in FIELDS[src] if k != 'notes'}
+    with open(SETTINGS_DEFAULTS, 'w', encoding='utf-8') as f:
+        json.dump(defaults, f, indent=1)
+    return f'settings saved for {name}'
+
+
 # ---------------------------------------------------------------- captures
 def captures():
     out = []
@@ -595,6 +706,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, REPLAY.info())
             if parts == ['api', 'stream']:
                 return self.stream()
+            if len(parts) == 3 and parts[:2] == ['api', 'settings'] and NAME_RE.match(parts[2]):
+                return self.send(200, load_settings(parts[2]))
             if len(parts) == 3 and parts[:2] == ['api', 'capture'] and NAME_RE.match(parts[2]):
                 return self.send(200, capture_detail(parts[2]))
             if len(parts) == 3 and parts[0] == 'files' and NAME_RE.match(parts[1]) and FILE_RE.match(parts[2]):
@@ -623,6 +736,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 r = delete_capture(name)
                 LIVE.msg(r)
                 return self.send(200, {'result': r})
+            if path == '/api/settings':
+                name = str(req.get('name', ''))
+                if not NAME_RE.match(name) or not os.path.isfile(os.path.join(LOGS, name + '.bin')):
+                    return self.send(400, {'error': 'bad name'})
+                r = save_settings(name, req.get('settings') or {})
+                LIVE.msg(r)
+                return self.send(200, {'result': r})
             if path == '/api/rename':
                 name = str(req.get('name', ''))
                 if not NAME_RE.match(name):
@@ -643,6 +763,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 name, r = larp_stop()
                 LIVE.msg(r)
                 LIVE.msg(decode(name))
+                if name and not os.path.isfile(settings_path(name)):
+                    LIVE.msg(save_settings(name, {}))
                 return self.send(200, {'result': r, 'name': name})
             if path == '/api/follow/start':
                 if FOLLOW['thread'] and FOLLOW['thread'].is_alive():
@@ -664,6 +786,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 r = REPLAY.start(os.path.join(LOGS, name), opts)
                 if larp_status()['running']:
                     r += ' (larp is running: it drives the pad too, quit the game for a clean replay)'
+                LIVE.msg(r)
+                return self.send(200, {'result': r})
+            if path == '/api/tone/start':
+                opts = {k: req.get(k) for k in ('program', 'levelDb', 'freq') if req.get(k) not in (None, '')}
+                r = REPLAY.start_tone(opts)
+                if larp_status()['running']:
+                    r += ' (larp is running: it drives the pad too, quit the game first)'
                 LIVE.msg(r)
                 return self.send(200, {'result': r})
             if path == '/api/replay/pause':
@@ -784,6 +913,18 @@ audio{width:100%;margin-top:8px}
  <div class="row" id="adv" style="display:none;margin-top:8px">
   <button id="bRecv">Receive only</button><button id="bSend">Send payload only</button><button id="bRecvStop">Stop receiving</button>
  </div>
+</div>
+
+<div class="card">
+ <h2>Haptics tone test</h2>
+ <div class="row">
+  <label>Test <select id="toneProg"><option value="alias">aliasing pairs (500/2500, 1000/2000, 250/2750 Hz)</option><option value="sweep">sweep 100 Hz to 3 kHz (20 s)</option><option value="single">one tone</option></select></label>
+  <label>frequency <input id="toneFreq" value="2500" style="width:70px"> Hz</label>
+  <label>level <input id="toneLevel" value="-12" style="width:50px"> dBFS</label>
+  <button class="primary" id="bTone">Play on the DualSense</button><button id="bToneStop">Stop</button>
+  <span id="toneState" class="pill">idle</span>
+ </div>
+ <p class="muted" style="margin:8px 0 0;font-size:12px">Plays pure tones on the pad's haptic channels (3/4), wired USB, game closed. It checks the claim that the DualSense keeps only 3 kHz of the 48 kHz it gets, unfiltered: then a tone at f above 1.5 kHz comes out at 3000 − f. In the pairs, if the second tone feels and sounds like the reference before it (2500 Hz like 500 Hz), the pad aliases and a band limit is justified; if it is a faint high whine or nothing, it doesn't alias there. The sweep's pitch turns back down after 1.5 kHz if it aliases. Feel the grips and listen close to the pad.</p>
 </div>
 
 <div class="grid2">
@@ -1023,6 +1164,11 @@ function makeView(slot){
   <button class="primary rgo">Replay</button><button class="rpause" title="Pause: the haptics stop, the trigger effects stay on so you can feel them; again to resume">Pause</button><button class="rstop">Stop</button><span class="pill rstate">idle</span>
  </div>
  <div class="muted" style="font-size:12px;margin-top:4px">Wired DualSense only (USB audio). The range is the selection on the chart, in this capture's own time (empty: all). Quit the game first: it drives the pad too.</div>
+ <details class="setd" style="margin-top:10px"><summary>Capture settings <span class="muted setst"></span></summary>
+  <div class="setf row" style="margin-top:6px;font-size:12px"></div>
+  <pre class="setl muted" style="font-size:11px;white-space:pre-wrap;margin:6px 0"></pre>
+  <button class="setsave">Save settings</button> <span class="muted" style="font-size:12px">Saved as &lt;capture&gt;.settings.json beside the capture; analysis/effect_report.py puts it in its report. The fields you fill are remembered for the next capture of the same source.</span>
+ </details>
  <details style="margin-top:10px"><summary>Events (rumble, triggers, light bar)</summary><div class="tablewrap"><table><thead><tr><th>PC time</th><th>t (s)</th><th>Event</th><th>Detail</th></tr></thead><tbody class="ev"></tbody></table></div></details>`;
  $('views').appendChild(el);
  const q=c=>el.querySelector(c),player=q('audio');
@@ -1033,8 +1179,21 @@ function makeView(slot){
   haptics:q('.rh').checked,triggers:q('.rt').checked,motors:q('.rm').checked,gainDb:+q('.rgain').value||0,forceL2:+q('.rfl').value||0,forceR2:+q('.rfr').value||0,triggerReduce:+q('.rred').value||0,track:v.data.source=='larp'?q('.rtrack').value:'haptics.wav'});log(r.result);replayPill(await (await fetch('/api/replay')).json())});
  q('.rstop').onclick=()=>act(async()=>log((await post('/api/replay/stop')).result));
  q('.rpause').onclick=()=>act(async()=>log((await post('/api/replay/pause')).result));
+ q('.setsave').onclick=()=>act(async()=>{if(!v.data)return;const vals={};q('.setf').querySelectorAll('[data-k]').forEach(i=>vals[i.dataset.k]=i.value);
+  log((await post('/api/settings',{name:v.data.name,settings:vals})).result);await loadSettings(v)});
  return v}
-function replayPill(r){rpUpdate(r);views.forEach(v=>{if(!v.data||!r)return;const p=v.q('.rstate'),mine=r.name==v.data.name;
+async function loadSettings(v){const r=await (await fetch('/api/settings/'+encodeURIComponent(v.data.name))).json(),st=r.settings,q=v.q;
+ const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+ q('.setst').textContent=r.saved?'(saved)':'(not saved yet)';
+ q('.setf').innerHTML=r.fields.map(k=>`<label class="muted">${k.replace(/_/g,' ')} <input data-k="${k}" value="${esc(st[k])}" style="width:${k=='notes'?360:150}px"></label>`).join(' ');
+ const L=st.larp;q('.setl').textContent=L?(L.note||('larp, from play.log (run started '+L.run_started+'):\n'+L.lines.join('\n'))):(st.source=='larp'?'play.log not found: set PADCAP_LARP_LOG to larp\'s logs\\play.log':'')}
+$('bTone').onclick=()=>act(async()=>{const r=await post('/api/tone/start',{program:$('toneProg').value,freq:+$('toneFreq').value||null,levelDb:+$('toneLevel').value});log(r.result);toneWatch()});
+$('bToneStop').onclick=()=>act(async()=>log((await post('/api/replay/stop')).result));
+function tonePill(r){const p=$('toneState'),mine=r&&r.name=='tone';
+ p.textContent=!mine?'idle':r.state=='playing'?r.t.toFixed(1)+' s · '+(r.label||''):r.state=='error'?'error: '+r.error:r.state;
+ p.classList.toggle('on',mine&&(r.state=='playing'||r.state=='starting'))}
+async function toneWatch(){for(;;){const r=await (await fetch('/api/replay')).json();tonePill(r);if(r.name!='tone'||!['starting','playing'].includes(r.state))return;await new Promise(f=>setTimeout(f,250))}}
+function replayPill(r){rpUpdate(r);tonePill(r);views.forEach(v=>{if(!v.data||!r)return;const p=v.q('.rstate'),mine=r.name==v.data.name;
  p.textContent=!mine?'idle':r.state=='playing'?'playing '+r.t.toFixed(2)+' s':r.state=='paused'?'paused at '+r.t.toFixed(2)+' s (triggers held)':r.state=='error'?'error: '+r.error:r.state;p.classList.toggle('on',mine&&(r.state=='playing'||r.state=='starting'||r.state=='paused'))})}
 function fill(v){const d=v.data,bs=d.blockSeconds,sent=v.q('.src').value=='sent'&&d.hapticsSent.length;
  const hap=sent?d.hapticsSent:d.haptics,n=Math.max(hap.length,d.speaker.length);v.blocks=[];
@@ -1054,6 +1213,7 @@ async function openCapture(name,slot){
  $('legTop').textContent=views[0]&&views[0].data?views[0].data.name:'–';$('legCmp').textContent=views[1]&&views[1].data?views[1].data.name:'–';
  $('legCmpWrap').style.display=views[1]&&views[1].data?'':'none';
  if(slot==1){$('shiftBox').style.display='';$('shift').value='0';if(views[0]&&views[0].data)align()}
+ loadSettings(v);
  sel=null;$('cmpCard').style.display='block';zoomFull();syncRange();$('cmpCard').scrollIntoView({behavior:'smooth'});}
 const MODES=['OFF','FEEDBACK','WEAPON','VIBRATION','MULTI_POSITION_FEEDBACK','SLOPE_FEEDBACK','MULTI_POSITION_VIBRATION'],MLEN=[0,2,3,3,10,4,11];
 function trig(hex){const b=hex.match(/../g).map(x=>parseInt(x,16));return ['L2','R2'].map((n,i)=>{const o=8+0x38*i,m=b[o]|(b[o+1]<<8);return `${n} ${MODES[m]??m} [${b.slice(o+8,o+8+(MLEN[m]??0)).join(' ')}]`}).join(' · ')}

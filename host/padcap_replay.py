@@ -27,6 +27,61 @@ DUALSENSE_PIDS = (0x0CE6, 0x0DF2)  # DualSense, DualSense Edge
 REPORT_LEN = 48  # USB output report 0x02
 
 
+# ---------------------------------------------------------------- tone test
+# Does the pad (or the path to it) alias? The claim to test: the DualSense takes 48 kHz on its
+# haptic channels and keeps 3 kHz of it without filtering, so a tone at f above 1.5 kHz comes
+# out at 3000 - f. Each pair below plays a reference tone, then its mirror about 1.5 kHz:
+# - the mirror feels and sounds like the reference: aliasing (a band limit is needed);
+# - the mirror is a faint high whine or nothing: no aliasing at that frequency.
+# The sweep rises from 100 Hz to 3 kHz: with aliasing, its pitch turns back down after 1.5 kHz.
+TONE_PAIRS = ((500, 2500), (1000, 2000), (250, 2750))
+TONE_SEG, TONE_GAP, TONE_FADE = 2.0, 1.0, 0.03
+
+
+def tone_program(program, level_db=-12.0, freq=None):
+    """(interleaved stereo samples, segments [(start s, end s, label)]) for a tone test."""
+    import array
+    import math
+    amp = 10 ** (float(level_db) / 20)
+    if not 0 < amp <= 1:
+        raise ValueError('level is in dBFS, at most 0')
+    parts = []  # (seconds, label, f(t) phase function or None)
+    if program == 'alias':
+        for ref, mirror in TONE_PAIRS:
+            parts += [(TONE_SEG, f'{ref} Hz (reference)', ref), (TONE_GAP, 'silence', None),
+                      (TONE_SEG, f'{mirror} Hz (aliases to {3000 - mirror} Hz if unfiltered)', mirror),
+                      (TONE_GAP, 'silence', None)]
+    elif program == 'sweep':
+        parts = [(20.0, 'sweep 100 Hz to 3 kHz (pitch turns back after 1.5 kHz if it aliases)', 'sweep')]
+    elif program == 'single':
+        f = float(freq or 0)
+        if not 20 <= f <= 20000:
+            raise ValueError('frequency is 20 to 20000 Hz')
+        parts = [(5.0, f'{f:g} Hz', f)]
+    else:
+        raise ValueError('program is alias, sweep or single')
+    out, segs, t0 = array.array('f'), [], 0.0
+    for secs, label, f in parts:
+        n = int(secs * RATE)
+        fade = int(TONE_FADE * RATE)
+        seg = array.array('f', bytes(8 * n))
+        if f is not None:
+            phase = 0.0
+            for i in range(n):
+                if f == 'sweep':
+                    hz = 100 * (30 ** (i / n))  # 100 Hz -> 3 kHz, logarithmic
+                else:
+                    hz = f
+                phase += 2 * math.pi * hz / RATE
+                g = amp * min(1.0, i / fade, (n - 1 - i) / fade)
+                v = g * math.sin(phase)
+                seg[2 * i] = seg[2 * i + 1] = v
+        out.extend(seg)
+        segs.append((t0, t0 + secs, label))
+        t0 += secs
+    return out, segs
+
+
 # ---------------------------------------------------------------- capture data
 def load_wav(path):
     """Interleaved float samples and channel count of a PCM16 or float32 WAV."""
@@ -282,6 +337,20 @@ class Replay:
         self.thread.start()
         return f'replaying {name}'
 
+    def start_tone(self, opts):
+        """A tone test on the haptic channels (see tone_program); no triggers, no motors."""
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError('a replay is running: stop it first')
+        program = str(opts.get('program', 'alias'))
+        pcm, segs = tone_program(program, float(opts.get('levelDb', -12)), opts.get('freq'))
+        self.stop_ev = threading.Event()
+        self.pause_ev = threading.Event()
+        self.status = {'state': 'starting', 'name': 'tone', 't': 0.0}
+        o = {'tone': (pcm, 2, segs), 'triggers': False, 'motors': False, 'haptics': True}
+        self.thread = threading.Thread(target=self._run, args=(None, o), daemon=True)
+        self.thread.start()
+        return f'tone test: {program}'
+
     def pause(self):
         """Toggles pause; returns the new state."""
         if not (self.thread and self.thread.is_alive()):
@@ -306,13 +375,18 @@ class Replay:
         motors_used = False
         try:
             t0, t1 = float(o.get('from', 0)), o.get('to')
-            larp = 'larpcap' in os.path.basename(folder)
-            track = o.get('track') or ('haptics-sent.wav' if larp else 'haptics.wav')
-            if track not in ('haptics.wav', 'haptics-sent.wav'):
-                raise ValueError('bad track')
             gain = 10 ** (float(o.get('gainDb', 0)) / 20)
             haptics = o.get('haptics', True)
-            pcm, ch = load_wav(os.path.join(folder, track))
+            segs = []
+            if folder is None:  # tone test
+                pcm, ch, segs = o['tone']
+                track = 'tone'
+            else:
+                larp = 'larpcap' in os.path.basename(folder)
+                track = o.get('track') or ('haptics-sent.wav' if larp else 'haptics.wav')
+                if track not in ('haptics.wav', 'haptics-sent.wav'):
+                    raise ValueError('bad track')
+                pcm, ch = load_wav(os.path.join(folder, track))
             frames = len(pcm) // ch
             t1 = frames / RATE if t1 in (None, '') else min(float(t1), frames / RATE)
             if t1 <= t0:
@@ -327,7 +401,8 @@ class Replay:
                     for k in range(2):
                         v = pcm[i * ch + min(k, ch - 1)] * gain
                         buf[j + 2 + k] = 1.0 if v > 1 else (-1.0 if v < -1 else v)
-            ev = [e for e in timeline(folder, o.get('triggers', True), o.get('motors', False)) if e[0] < t1]
+            ev = [] if folder is None else \
+                [e for e in timeline(folder, o.get('triggers', True), o.get('motors', False)) if e[0] < t1]
             fl, fr = int(o.get('forceL2', 0) or 0), int(o.get('forceR2', 0) or 0)
             if not (0 <= fl <= 7 and 0 <= fr <= 7):
                 raise ValueError('force steps are 0-7')
@@ -424,7 +499,10 @@ class Replay:
                 if changed:
                     write(report(l2, r2, mot, mot != (0, 0)))  # ...then leave the haptics on
                     motors_used |= mot != (0, 0)
-                self._set(t=round(now, 3))
+                if segs:
+                    self._set(t=round(now, 3), label=next((s[2] for s in segs if s[0] <= now < s[1]), ''))
+                else:
+                    self._set(t=round(now, 3))
                 if finished:
                     break
                 time.sleep(0.004)
@@ -502,6 +580,21 @@ def main(argv):
         for d in audio_devices():
             print(d)
         sdl().SDL_QuitSubSystem(SDL_INIT_AUDIO)
+        return
+    if argv[:1] == ['--tone']:
+        prog = argv[1] if len(argv) > 1 else 'alias'
+        opts = {'program': 'single', 'freq': float(prog)} if prog.replace('.', '').isdigit() else {'program': prog}
+        if len(argv) > 2:
+            opts['levelDb'] = float(argv[2])
+        print(REPLAY.start_tone(opts))
+        try:
+            while REPLAY.thread.is_alive():
+                time.sleep(0.25)
+                i = REPLAY.info()
+                print('\r', f"{i.get('state')} {i.get('t', 0):6.2f} s  {i.get('label', '')}".ljust(100), end='')
+        except KeyboardInterrupt:
+            REPLAY.stop()
+        print('\n', REPLAY.info())
         return
     folder = argv[0]
     opts = {'from': float(argv[1]) if len(argv) > 1 else 0.0, 'to': float(argv[2]) if len(argv) > 2 else None}

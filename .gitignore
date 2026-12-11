@@ -17,3 +17,5 @@ __pycache__/
 *.bak
 larpcap.ctl
 larpcap.state
+# Capture settings saved by the web app (may name local setups)
+settings-defaults.json

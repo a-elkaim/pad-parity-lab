@@ -37,6 +37,10 @@ It was built to bring [larp](https://github.com/larpcity/larp) (the Xbox build o
 
 Record **the same short sequence on both** (same menu moves, the same action), and name both captures alike.
 
+5. **Settings:** each capture view has *Capture settings*, saved as `<capture>.settings.json` beside the `.bin` (it follows renames and deletes).
+   - PS5: console firmware, game version, controller and its firmware, vibration and trigger effect intensity, notes. What you fill is remembered for the next PS5 capture.
+   - larp: the commit, the launch line and the `LARP_*` settings, read from the header of larp's `play.log` (`$PADCAP_LARP_LOG`, else `play.log` beside or in the captures folder). Paths become `<path>` and `LARP_OWNED` becomes `<set>`. They're only taken when the capture was made during that run of larp, and *Stop larp capture* saves them automatically.
+
 ## Comparing
 
 | Script | Question it answers |
@@ -51,8 +55,13 @@ Record **the same short sequence on both** (same menu moves, the same action), a
 | `analysis/impact_spectrum.py DIR...` | Finds the strong events (impacts, shots): length, peak, RMS, clipping and energy per band. |
 | `analysis/compare_effects.py PS5_PADLOG [LARP_LOG]` | Distinct trigger effects on each side, and the DualSense bytes larp encodes for them. |
 | `host/haptics_clicks.py haptics.wav` | Lists the haptic events of one capture and saves the distinct shapes. |
+| `analysis/effect_report.py PS5 LARP OUT [--event N]` | One matching effect, packaged to share: the raw samples of both sides (WAV), the alignment and fitted gain, power spectra (`spectrum.svg` / `.csv`), the waveforms overlaid, peak / RMS / energy above 1.3, 1.5 and 3 kHz per channel, both captures' settings (`report.json`), and a `README.md` summary. |
 
 The web app's *Replay* plays any capture on a wired pad: a larp capture's game mix at another gain, without the rumble wave, or at another motor power level or trigger force. Use it to decide by feel without the game. Two of the larp fixes were found this way.
+
+The *Haptics tone test* card (or `python -I host/padcap_replay.py --tone alias|sweep|<Hz> [dBFS]`) plays pure tones on the pad's haptic channels. It tests whether the pad aliases: if it keeps only 3 kHz of the 48 kHz it gets, unfiltered, a tone at f above 1.5 kHz comes out at 3000 − f. The pairs play a reference, then its mirror (500 then 2500 Hz, 1000 then 2000 Hz, 250 then 2750 Hz). A mirror that feels and sounds like its reference means the pad aliases. The sweep (100 Hz to 3 kHz) turns back down in pitch after 1.5 kHz if it does.
+
+**What the captures can and can't show:** both sides are the digital samples the game wrote to the haptics output. On the PS5 that's the haptics audio port, before the system. In larp it's the PadHaptics mix and what larp sent. They show whether the two games send the same thing, not what the console's audio system or the pad do afterwards. The tone test is for that.
 
 ## Porting to another title
 
